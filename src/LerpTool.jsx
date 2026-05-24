@@ -9,7 +9,10 @@ const COLOR_LERP = "#a5d6a7";
 const DOT_R      = 4;
 const LINE_W     = 2;
 const BG         = "#0d1b2a";
-const GRID_CELL  = 40;   // px per grid square
+const GRID_CELL  = 40;       // px per grid square
+
+const N_STEPS    = 120;      // number of animation frames from t=0 to t=1
+                              // higher = slower, lower = faster
 
 // ─────────────────────────────────────────────────────────────
 //  Pure helpers
@@ -31,25 +34,38 @@ function toGrid(px, py) {
   };
 }
 
-/** Lerp two polylines vertex-by-vertex */
-function lerpPoly(pA, pB, t) {
-  const len = Math.min(pA.length, pB.length);
+/**
+ * Lerp(A, B, n, t)
+ *
+ * Interpolates between two polylines vertex-by-vertex.
+ *   A — source polyline (array of {x, y})
+ *   B — target polyline (array of {x, y})
+ *   n — total number of animation steps (controls granularity)
+ *   t — current interpolation value in [0, 1]
+ *
+ * The n parameter maps the discrete frame index onto the
+ * continuous [0,1] range: frame k corresponds to t = k / n.
+ * Passing t directly lets both the animation loop and the
+ * manual slider use the same function.
+ */
+function lerpPolyline(A, B, n, t) {
+  const clampedT = Math.min(1, Math.max(0, t));
+  const len = Math.min(A.length, B.length);
   const out = [];
   for (let i = 0; i < len; i++) {
     out.push({
-      x: pA[i].x + (pB[i].x - pA[i].x) * t,
-      y: pA[i].y + (pB[i].y - pA[i].y) * t,
+      x: A[i].x + (B[i].x - A[i].x) * clampedT,
+      y: A[i].y + (B[i].y - A[i].y) * clampedT,
     });
   }
   return out;
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Canvas draw functions
+//  Canvas draw helpers
 // ─────────────────────────────────────────────────────────────
 
 function drawGrid(ctx, W, H) {
-  // background
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, W, H);
 
@@ -63,13 +79,13 @@ function drawGrid(ctx, W, H) {
     ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
   }
 
-  // axis lines (top + left edge)
+  // axis lines
   ctx.strokeStyle = "rgba(255,255,255,0.14)";
   ctx.lineWidth   = 1;
   ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(W, 0); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, H); ctx.stroke();
 
-  // axis tick labels — every 2 cells
+  // tick labels every 2 cells
   ctx.fillStyle    = "rgba(255,255,255,0.18)";
   ctx.font         = "9px monospace";
   ctx.textAlign    = "center";
@@ -93,7 +109,6 @@ function drawPolyline(ctx, pts, color) {
   ctx.lineCap     = "round";
   ctx.lineJoin    = "round";
 
-  // line
   if (pts.length > 1) {
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
@@ -101,7 +116,6 @@ function drawPolyline(ctx, pts, color) {
     ctx.stroke();
   }
 
-  // dots + coordinate labels
   ctx.font         = "bold 10px monospace";
   ctx.textAlign    = "left";
   ctx.textBaseline = "bottom";
@@ -123,7 +137,6 @@ function drawPolyline(ctx, pts, color) {
     const ly  = p.y - 8;
     const tw  = ctx.measureText(lbl).width;
 
-    // pill background
     ctx.fillStyle = "rgba(13,27,42,0.82)";
     ctx.beginPath();
     ctx.roundRect(lx - 3, ly - 13, tw + 8, 15, 3);
@@ -151,31 +164,37 @@ const PHASE_META = {
     badgeBg: "#e65100", badgeFg: "#fff3e0",
   },
   lerp: {
-    label:   "LERP active",
-    hint:    "Drag the slider — green curve interpolates between A and B",
+    label:   "LERP ready",
+    hint:    "Use the slider or press A to animate",
     badgeBg: "#2e7d32", badgeFg: "#e8f5e9",
+  },
+  animating: {
+    label:   "Animating",
+    hint:    "Press A or click Stop to pause",
+    badgeBg: "#6a1b9a", badgeFg: "#f3e5f5",
   },
 };
 
 // ─────────────────────────────────────────────────────────────
-//  Coordinate panel helper
+//  Coordinate panel
 // ─────────────────────────────────────────────────────────────
 function CoordPanel({ title, color, pts }) {
-  const items = pts.map((p, i) => {
-    const g = toGrid(p.x, p.y);
-    return (
-      <div key={i} style={{ display: "flex", gap: "6px" }}>
-        <span style={{ color, fontWeight: 500 }}>P{i}</span>
-        <span style={{ color: "#94a3b8" }}>({g.x}, {g.y})</span>
-      </div>
-    );
-  });
-
   return (
     <div style={s.cpBox}>
       <div style={{ ...s.cpTitle, color }}>{title}</div>
       <div style={s.cpPts}>
-        {items.length ? items : <span style={{ color: "#475569" }}>—</span>}
+        {pts.length
+          ? pts.map((p, i) => {
+              const g = toGrid(p.x, p.y);
+              return (
+                <div key={i} style={{ display: "flex", gap: "6px" }}>
+                  <span style={{ color, fontWeight: 500 }}>P{i}</span>
+                  <span style={{ color: "#94a3b8" }}>({g.x}, {g.y})</span>
+                </div>
+              );
+            })
+          : <span style={{ color: "#475569" }}>—</span>
+        }
       </div>
     </div>
   );
@@ -187,20 +206,23 @@ function CoordPanel({ title, color, pts }) {
 export default function LerpTool() {
   const canvasRef = useRef(null);
 
-  // Polyline data in refs — always current inside draw()
-  const polyARef = useRef([]);
-  const polyBRef = useRef([]);
-  const phaseRef = useRef("A");
-  const tValRef  = useRef(0);
+  // polyline data in refs — always current inside draw / RAF
+  const polyARef    = useRef([]);
+  const polyBRef    = useRef([]);
+  const phaseRef    = useRef("A");   // "A" | "B" | "lerp" | "animating"
+  const tValRef     = useRef(0);
+  const frameRef    = useRef(0);     // current frame index 0..N_STEPS
+  const dirRef      = useRef(1);     // +1 = forward, -1 = reverse
+  const rafRef      = useRef(null);  // requestAnimationFrame handle
 
-  // React state — drives UI re-renders
+  // React state — drives UI re-renders only
   const [phase,   setPhase]   = useState("A");
   const [tSlider, setTSlider] = useState(0);
   const [ptsA,    setPtsA]    = useState([]);
   const [ptsB,    setPtsB]    = useState([]);
   const [ptsL,    setPtsL]    = useState([]);
 
-  // ── draw ──────────────────────────────────────────────────
+  // ── draw ────────────────────────────────────────────────────
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -210,28 +232,85 @@ export default function LerpTool() {
     drawGrid(ctx, W, H);
     drawPolyline(ctx, polyARef.current, COLOR_A);
 
-    if (phaseRef.current === "B" || phaseRef.current === "lerp") {
+    if (phaseRef.current === "B" ||
+        phaseRef.current === "lerp" ||
+        phaseRef.current === "animating") {
       drawPolyline(ctx, polyBRef.current, COLOR_B);
     }
 
     let lp = [];
     if (
-      phaseRef.current === "lerp" &&
+      (phaseRef.current === "lerp" || phaseRef.current === "animating") &&
       polyARef.current.length > 0 &&
       polyBRef.current.length > 0
     ) {
-      lp = lerpPoly(polyARef.current, polyBRef.current, tValRef.current);
+      lp = lerpPolyline(polyARef.current, polyBRef.current, N_STEPS, tValRef.current);
       drawPolyline(ctx, lp, COLOR_LERP);
     }
 
-    // sync coordinate panels
+    // sync coord panels
     setPtsA([...polyARef.current]);
-    setPtsB(phaseRef.current === "B" || phaseRef.current === "lerp"
-      ? [...polyBRef.current] : []);
+    setPtsB(
+      phaseRef.current === "B" ||
+      phaseRef.current === "lerp" ||
+      phaseRef.current === "animating"
+        ? [...polyBRef.current]
+        : []
+    );
     setPtsL(lp);
   }, []);
 
-  // ── resize ────────────────────────────────────────────────
+  // ── animation loop ──────────────────────────────────────────
+  const animate = useCallback(() => {
+    // advance frame
+    frameRef.current += dirRef.current;
+
+    // bounce at ends
+    if (frameRef.current >= N_STEPS) {
+      frameRef.current = N_STEPS;
+      dirRef.current   = -1;
+    } else if (frameRef.current <= 0) {
+      frameRef.current = 0;
+      dirRef.current   = 1;
+    }
+
+    // t = frame / n  ← this is where n maps to t
+    tValRef.current = frameRef.current / N_STEPS;
+
+    // sync slider UI
+    setTSlider(Math.round(tValRef.current * 100));
+
+    draw();
+
+    rafRef.current = requestAnimationFrame(animate);
+  }, [draw]);
+
+  // ── start / stop animation ──────────────────────────────────
+  const startAnimation = useCallback(() => {
+    if (phaseRef.current !== "lerp" && phaseRef.current !== "animating") return;
+    if (rafRef.current) return; // already running
+    phaseRef.current = "animating";
+    setPhase("animating");
+    rafRef.current = requestAnimationFrame(animate);
+  }, [animate]);
+
+  const stopAnimation = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (phaseRef.current === "animating") {
+      phaseRef.current = "lerp";
+      setPhase("lerp");
+    }
+  }, []);
+
+  const toggleAnimation = useCallback(() => {
+    if (rafRef.current) stopAnimation();
+    else                startAnimation();
+  }, [startAnimation, stopAnimation]);
+
+  // ── resize ───────────────────────────────────────────────────
   useEffect(() => {
     function resize() {
       const canvas = canvasRef.current;
@@ -245,7 +324,14 @@ export default function LerpTool() {
     return () => window.removeEventListener("resize", resize);
   }, [draw]);
 
-  // ── input helpers ─────────────────────────────────────────
+  // ── cleanup RAF on unmount ───────────────────────────────────
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  // ── pointer helpers ──────────────────────────────────────────
   function getPos(e) {
     const rect = canvasRef.current.getBoundingClientRect();
     const src  = e.touches ? e.touches[0] : e;
@@ -253,7 +339,7 @@ export default function LerpTool() {
   }
 
   function addPoint(e) {
-    if (phaseRef.current === "lerp") return;
+    if (phaseRef.current === "lerp" || phaseRef.current === "animating") return;
     const p = getPos(e);
     if (phaseRef.current === "A") polyARef.current = [...polyARef.current, p];
     else                          polyBRef.current = [...polyBRef.current, p];
@@ -278,26 +364,32 @@ export default function LerpTool() {
   }
 
   function reset() {
-    polyARef.current = [];
-    polyBRef.current = [];
-    phaseRef.current = "A";
-    tValRef.current  = 0;
+    stopAnimation();
+    polyARef.current  = [];
+    polyBRef.current  = [];
+    phaseRef.current  = "A";
+    tValRef.current   = 0;
+    frameRef.current  = 0;
+    dirRef.current    = 1;
     setPhase("A");
     setTSlider(0);
     draw();
   }
 
   function handleSlider(e) {
+    stopAnimation();
     const v = parseInt(e.target.value);
-    tValRef.current = v / 100;
+    tValRef.current  = v / 100;
+    frameRef.current = Math.round((v / 100) * N_STEPS);
     setTSlider(v);
     draw();
   }
 
-  // ── keyboard shortcuts ────────────────────────────────────
+  // ── keyboard shortcuts ───────────────────────────────────────
   useEffect(() => {
     function onKey(e) {
       if (e.code === "Space") { e.preventDefault(); finishPhase(); }
+      if (e.code === "KeyA")  toggleAnimation();
       if (e.code === "KeyZ")  undo();
       if (e.code === "KeyR")  reset();
     }
@@ -305,52 +397,74 @@ export default function LerpTool() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const meta     = PHASE_META[phase];
-  const sliderOn = phase === "lerp";
+  const meta      = PHASE_META[phase];
+  const sliderOn  = phase === "lerp" || phase === "animating";
+  const canAnimate= phase === "lerp" || phase === "animating";
+  const isPlaying = phase === "animating";
 
   return (
     <div style={s.wrap}>
 
-      {/* toolbar */}
+      {/* ── toolbar ── */}
       <div style={s.toolbar}>
         <span style={{ ...s.badge, background: meta.badgeBg, color: meta.badgeFg }}>
           {meta.label}
         </span>
         <span style={s.hint}>{meta.hint}</span>
-        <button style={s.btn} onClick={undo}>↩ Undo</button>
-        <button style={{ ...s.btn, ...s.btnDanger }} onClick={reset}>↺ Reset</button>
+
+        {/* animate / stop button — only shown when lerp is ready */}
+        <button
+          style={{
+            ...s.btn,
+            ...(isPlaying ? s.btnActive : {}),
+            opacity: canAnimate ? 1 : 0.35,
+            pointerEvents: canAnimate ? "auto" : "none",
+          }}
+          onClick={toggleAnimation}
+          aria-label={isPlaying ? "Stop animation" : "Start animation"}
+        >
+          {isPlaying ? "⏹ Stop" : "▶ Animate"}
+        </button>
+
+        <button style={s.btn} onClick={undo}  aria-label="Undo last point">↩ Undo</button>
+        <button style={{ ...s.btn, ...s.btnDanger }} onClick={reset} aria-label="Reset">↺ Reset</button>
       </div>
 
-      {/* canvas */}
+      {/* ── canvas ── */}
       <canvas
         ref={canvasRef}
         style={s.canvas}
         onClick={addPoint}
         onContextMenu={(e) => { e.preventDefault(); finishPhase(); }}
         onTouchStart={(e) => { e.preventDefault(); addPoint(e); }}
-        aria-label="Drawing canvas — left-click to add points, right-click to finish polyline"
+        aria-label="Drawing canvas"
       />
 
-      {/* slider */}
-      <div style={{ ...s.sliderRow, opacity: sliderOn ? 1 : 0.35, pointerEvents: sliderOn ? "auto" : "none" }}>
+      {/* ── slider ── */}
+      <div style={{
+        ...s.sliderRow,
+        opacity: sliderOn ? 1 : 0.35,
+        pointerEvents: sliderOn ? "auto" : "none",
+      }}>
         <span style={s.sliderLabel}>t</span>
         <input
           type="range" min={0} max={100} step={1}
-          value={tSlider} onChange={handleSlider}
+          value={tSlider}
+          onChange={handleSlider}
           style={{ flex: 1, accentColor: COLOR_LERP }}
           aria-label="Interpolation t value 0 to 1"
         />
         <span style={s.tVal}>{(tSlider / 100).toFixed(2)}</span>
       </div>
 
-      {/* coordinate panels */}
+      {/* ── coordinate panels ── */}
       <div style={s.coordsGrid}>
         <CoordPanel title="Polyline A"   color={COLOR_A}    pts={ptsA} />
         <CoordPanel title="Polyline B"   color={COLOR_B}    pts={ptsB} />
         <CoordPanel title="Lerp(A,B,t)"  color={COLOR_LERP} pts={ptsL} />
       </div>
 
-      {/* legend */}
+      {/* ── legend ── */}
       <div style={s.legend}>
         {[
           [COLOR_A,    "Polyline A"],
@@ -362,7 +476,7 @@ export default function LerpTool() {
             <span style={s.legendLabel}>{label}</span>
           </div>
         ))}
-        <span style={s.keys}>Space = finish · Z = undo · R = reset</span>
+        <span style={s.keys}>A = animate · Space = finish · Z = undo · R = reset</span>
       </div>
 
     </div>
@@ -387,13 +501,16 @@ const s = {
     fontSize: "12px", fontWeight: 500,
     padding: "3px 10px", borderRadius: "4px", whiteSpace: "nowrap",
   },
-  hint:       { fontSize: "13px", color: "#94a3b8", flex: 1 },
+  hint:      { fontSize: "13px", color: "#94a3b8", flex: 1 },
   btn: {
     fontSize: "13px", padding: "5px 12px", cursor: "pointer",
     background: "transparent", border: "0.5px solid #475569",
     borderRadius: "6px", color: "#e2e8f0",
   },
-  btnDanger:  { borderColor: "#ef4444", color: "#fca5a5" },
+  btnActive: {
+    background: "#3b0764", borderColor: "#a855f7", color: "#e9d5ff",
+  },
+  btnDanger: { borderColor: "#ef4444", color: "#fca5a5" },
   canvas: {
     width: "100%", display: "block",
     cursor: "crosshair", borderRadius: "6px",
@@ -405,7 +522,7 @@ const s = {
     borderRadius: "6px", border: "0.5px solid #334155",
     transition: "opacity .2s",
   },
-  sliderLabel:{ fontSize: "13px", color: "#94a3b8", fontStyle: "italic" },
+  sliderLabel: { fontSize: "13px", color: "#94a3b8", fontStyle: "italic" },
   tVal: {
     fontSize: "14px", fontWeight: 500,
     color: "#e2e8f0", minWidth: "36px", textAlign: "right",
@@ -417,7 +534,7 @@ const s = {
     background: "#1e293b", border: "0.5px solid #334155",
     borderRadius: "6px", padding: "8px 10px", minHeight: "52px",
   },
-  cpTitle:    { fontSize: "11px", fontWeight: 500, marginBottom: "4px" },
+  cpTitle:   { fontSize: "11px", fontWeight: 500, marginBottom: "4px" },
   cpPts: {
     fontSize: "11px", color: "#94a3b8",
     fontFamily: "monospace", lineHeight: 1.7,
